@@ -1,0 +1,3 @@
+idf_component_register(SRCS "app_audio.c"
+    INCLUDE_DIRS "include"
+    PRIV_REQUIRES esp-mosaico-bsp espressif__esp_codec_dev lwip esp_ringbuf esp_timer freertos log)

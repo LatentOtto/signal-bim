@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Signal voice bridge</title>
+<script src="https://unpkg.com/agora-rtc-sdk-ng@4.24.10/AgoraRTC_N-production.js"></script>
+<script src="https://unpkg.com/agora-rtm@2.3.0/agora-rtm.js"></script>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 24px; background: #111; color: #eee; }
+  button { font-size: 18px; padding: 10px 24px; }
+  #caption { font-size: 28px; margin: 16px 0; min-height: 40px; color: #7fd; }
+  pre { background: #000; padding: 12px; height: 55vh; overflow: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<h2>Signal voice bridge</h2>
+<p>Keep this tab open. Mosaico mic &rarr; agent; agent voice &rarr; Mosaico speaker; captions &rarr; Mosaico screen.</p>
+<button id="start">Start</button>
+<div id="caption"></div>
+<pre id="log"></pre>
+<script>
+const FRAME_SAMPLES = 320;              // 20 ms at 16 kHz
+const logEl = document.getElementById("log");
+let ws, ctx;
+const seenTypes = new Set();
+let rawLogged = 0;
+
+function log(text) {
+  logEl.textContent += new Date().toLocaleTimeString() + "  " + text + "\n";
+  logEl.scrollTop = logEl.scrollHeight;
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "log", text }));
+}
+
+// Mosaico mic frames (Int16 PCM from the bridge) -> Web Audio -> Agora custom track.
+const micQueue = [];
+let micQueued = 0;
+function onDeviceAudio(buf) {
+  const i16 = new Int16Array(buf);
+  const f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  micQueue.push(f);
+  micQueued += f.length;
+  while (micQueued > 16000) micQueued -= micQueue.shift().length;   // cap latency at 1 s
+}
+
+function makeMicTrack() {
+  const dest = ctx.createMediaStreamDestination();
+  const player = ctx.createScriptProcessor(1024, 1, 1);
+  let cur = null, pos = 0;
+  player.onaudioprocess = (ev) => {
+    const out = ev.outputBuffer.getChannelData(0);
+    for (let i = 0; i < out.length; i++) {
+      if (!cur || pos >= cur.length) {
+        cur = micQueue.shift(); pos = 0;
+        if (cur) micQueued -= cur.length;
+      }
+      out[i] = cur ? cur[pos++] : 0;
+    }
+  };
+  player.connect(dest);
+  return AgoraRTC.createCustomAudioTrack({ mediaStreamTrack: dest.stream.getAudioTracks()[0] });
+}
+
+// Agent voice (remote Agora track) -> 16 kHz Int16 frames -> bridge (never played locally).
+// Exactly one capture at a time: the agent re-publishes its track, and a second
+// capture would interleave duplicate audio and overflow the Mosaico buffer.
+let agentCapture = null;
+function stopAgentCapture() {
+  if (!agentCapture) return;
+  agentCapture.proc.onaudioprocess = null;
+  agentCapture.src.disconnect();
+  agentCapture.proc.disconnect();
+  agentCapture.mute.disconnect();
+  agentCapture.sink.srcObject = null;
+  agentCapture = null;
+}
+function captureAgent(track) {
+  stopAgentCapture();
+  const ms = new MediaStream([track.getMediaStreamTrack()]);
+  const sink = new Audio(); sink.srcObject = ms; sink.muted = true; sink.play().catch(() => {});
+  const src = ctx.createMediaStreamSource(ms);
+  const proc = ctx.createScriptProcessor(1024, 1, 1);
+  const pending = new Int16Array(FRAME_SAMPLES * 8);
+  let n = 0;
+  proc.onaudioprocess = (ev) => {
+    const input = ev.inputBuffer.getChannelData(0);
+    for (let i = 0; i < input.length; i++) {
+      const v = Math.max(-1, Math.min(1, input[i]));
+      pending[n++] = v * 32767;
+      if (n === FRAME_SAMPLES) {
+        if (ws.readyState === 1) ws.send(pending.slice(0, FRAME_SAMPLES).buffer);
+        n = 0;
+      }
+    }
+  };
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  agentCapture = { src, proc, mute, sink };
+}
+
+// Transcripts over RTM -> captions. Format is parsed loosely and logged for inspection.
+function onRtm(raw) {
+  const s = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
+  if (rawLogged < 5) { rawLogged++; log("rtm raw: " + s.slice(0, 300)); }
+  let m;
+  try { m = JSON.parse(s); } catch { return; }
+  const kind = String(m.object || m.type || "unknown");
+  if (!seenTypes.has(kind)) { seenTypes.add(kind); log("rtm message type: " + kind); }
+  const isUser = kind.includes("user") && kind.includes("transcription");
+  if (isUser && m.text) {
+    const final = m.final === true || m.turn_status === 1;
+    document.getElementById("caption").textContent = m.text;
+    ws.send(JSON.stringify({ type: "caption", text: m.text, final }));
+  }
+}
+
+document.getElementById("start").onclick = async () => {
+  document.getElementById("start").disabled = true;
+  try {
+    const cfg = await (await fetch("/config")).json();
+    ctx = new AudioContext({ sampleRate: 16000 });
+    ws = new WebSocket(`ws://${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (e) => { if (typeof e.data !== "string") onDeviceAudio(e.data); };
+    await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+    log("bridge connected");
+
+    const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+    client.on("user-published", async (user, type) => {
+      if (type !== "audio") return;
+      await client.subscribe(user, "audio");
+      log("agent audio subscribed (uid " + user.uid + ")");
+      captureAgent(user.audioTrack);
+    });
+    client.on("user-joined", (u) => log("joined channel: uid " + u.uid));
+    client.on("user-left", (u) => log("left channel: uid " + u.uid));
+    await client.join(cfg.appId, cfg.channel, cfg.token, cfg.uid);
+    await client.publish([makeMicTrack()]);
+    log("RTC joined '" + cfg.channel + "' as " + cfg.uid + ", publishing Mosaico mic");
+
+    const rtm = new AgoraRTM.RTM(cfg.appId, String(cfg.uid));
+    rtm.addEventListener("message", (ev) => onRtm(ev.message));
+    await rtm.login({ token: cfg.token });
+    await rtm.subscribe(cfg.channel);
+    log("RTM subscribed (transcripts)");
+
+    const r = await (await fetch("/start", { method: "POST" })).json();
+    log("agent start: " + JSON.stringify(r));
+  } catch (e) {
+    log("ERROR: " + (e && (e.message || JSON.stringify(e))));
+    document.getElementById("start").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
